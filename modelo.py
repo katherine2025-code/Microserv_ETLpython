@@ -23,6 +23,11 @@ from data_loader import obtener_dataset_ml
 _DIR_PROYECTO = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.abspath(os.path.join(_DIR_PROYECTO, os.getenv('MODEL_DIR', './modelos')))
 
+# Umbral de "ocupación real cercana a cero" (en %). Las observaciones con ocupación real por debajo
+# de este valor se EXCLUYEN del MAPE/Precisión (la división Eᵢ/realᵢ se dispara cerca de cero) y su
+# error se analiza aparte con MAE, tal como define la tesis.
+UMBRAL_OCUPACION_CERO = 1.0
+
 # ==========================================================================================
 # VARIABLES QUE EL MODELO NO DEBE USAR COMO PREDICTORAS (FUGA DE DATOS / "DATA LEAKAGE")
 # ==========================================================================================
@@ -135,33 +140,45 @@ class ModeloPredictor:
         return data
 
     def calcular_metricas(self, y_test, y_pred):
-        """Calcula las métricas de evaluación"""
+        """Calcula las métricas de evaluación según las definiciones de la tesis.
+
+        - Error absoluto por observación: Eᵢ = |OCCrealᵢ − OCCpredᵢ|.
+        - MAE = (1/n)·Σ Eᵢ  (global, sobre todas las observaciones).
+        - MAPE = (100/m)·Σ (Eᵢ / OCCrealᵢ)  SOLO sobre las m observaciones con ocupación real por
+          encima de UMBRAL_OCUPACION_CERO. Las observaciones con ocupación real = 0 o cercana a 0 se
+          EXCLUYEN del MAPE (la división distorsiona) y su error se reporta aparte con MAE (`mae_cero`),
+          como indica la tesis.
+        - Precisión = 100 − MAPE.
+        - R² = coeficiente de determinación (sklearn).
+        """
+        y_test = np.asarray(y_test, dtype=float)
+        y_pred = np.asarray(y_pred, dtype=float)
+
         rmse = np.sqrt(mean_squared_error(y_test, y_pred))
         mae = mean_absolute_error(y_test, y_pred)
         r2 = r2_score(y_test, y_pred)
 
-        # Fórmula de precisión personalizada de la Tesis
-        errores_relativos = []
-        for real, pred in zip(y_test, y_pred):
-            if real != 0:
-                error = abs(real - pred) / abs(real)
-                errores_relativos.append(error)
-            else:
-                if pred != 0:
-                    errores_relativos.append(1.0)
+        # MAPE / Precisión: solo donde la ocupación real NO es cercana a cero.
+        mask_pct = y_test > UMBRAL_OCUPACION_CERO
+        if mask_pct.any():
+            errores_relativos = np.abs(y_test[mask_pct] - y_pred[mask_pct]) / np.abs(y_test[mask_pct])
+            mape = round(float(np.mean(errores_relativos) * 100), 2)
+        else:
+            mape = 0.0
+        precision = round(max(0.0, min(100.0, 100 - mape)), 2)  # Precisión = 100 − MAPE
 
-        precision = (1 - np.mean(errores_relativos)) * 100 if errores_relativos else 0
-        precision = max(0, min(100, precision))
+        # Observaciones con ocupación real ≈ 0: su error se analiza con MAE, no con porcentaje.
+        n_cero = int((~mask_pct).sum())
+        mae_cero = round(float(mean_absolute_error(y_test[~mask_pct], y_pred[~mask_pct])), 2) if n_cero else 0.0
 
-        precision = round(float(precision), 2)
         return {
             'rmse': round(float(rmse), 2),
             'mae': round(float(mae), 2),
             'r2': round(float(r2), 4),
+            'mape': mape,
             'precision': precision,
-            # MAPE (error porcentual absoluto medio). Por la definición de la tesis
-            # Precisión = 100 − MAPE, se expone explícito para la tabla de operacionalización.
-            'mape': round(100 - precision, 2),
+            'mae_cero': mae_cero,   # MAE de las observaciones con ocupación real ≈ 0
+            'n_cero': n_cero,       # cuántas observaciones ≈ 0 se analizaron por MAE (no por MAPE)
         }
 
     def _metricas_dobles(self, crear_estimador, X, y, X_train, y_train, X_test, y_test, fechas, gkf):
