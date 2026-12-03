@@ -153,11 +153,15 @@ class ModeloPredictor:
         precision = (1 - np.mean(errores_relativos)) * 100 if errores_relativos else 0
         precision = max(0, min(100, precision))
 
+        precision = round(float(precision), 2)
         return {
             'rmse': round(float(rmse), 2),
             'mae': round(float(mae), 2),
             'r2': round(float(r2), 4),
-            'precision': round(float(precision), 2)
+            'precision': precision,
+            # MAPE (error porcentual absoluto medio). Por la definición de la tesis
+            # Precisión = 100 − MAPE, se expone explícito para la tabla de operacionalización.
+            'mape': round(100 - precision, 2),
         }
 
     def _metricas_dobles(self, crear_estimador, X, y, X_train, y_train, X_test, y_test, fechas, gkf):

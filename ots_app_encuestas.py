@@ -257,13 +257,17 @@ def _extraer_turista(row, cont):
             hay_gasto = True
 
     def escala(campo):
+        # Escala 1-5. Si no hay respuesta se devuelve None (NULL), NO 0: el 0 no es un valor
+        # válido de la escala, e imputarlo ALTERA el indicador (baja el promedio de satisfacción y
+        # contaba los faltantes como "insatisfechos"). Marco DAMA: el faltante se deja como faltante,
+        # no se imputa. Los reportes ya excluyen NULL (AVG/NULLIF, WHERE ... IS NOT NULL).
         texto = _texto(row, campo)
         m = re.search(r'\d', texto) if texto else None
-        return int(m.group()) if m else 0  # 'N/A' o vacío -> 0 (convención del ETL)
+        return int(m.group()) if m else None
 
     registro = {
         'genero': genero,
-        'edad': edad if edad is not None else 0,
+        'edad': edad,  # None (NULL) si falta: 0 no es una edad válida; no se imputa (DAMA)
         'pais_residencia': pais,
         'ciudad_residencia': NO_RESPONDER,  # esta encuesta no pregunta ciudad
         'nivel_educativo': categoria('educacion', NIVEL_EDUCATIVO_MAPEO),
