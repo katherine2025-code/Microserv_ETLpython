@@ -366,7 +366,7 @@ def _extraer_hotel(row, fecha_captura):
             f"se registró en {canton_declarado}; se usó {canton_declarado}"
         )
 
-    bloques, fechas_vistas = [], set()
+    bloques, bloques_rechazados, fechas_vistas = [], [], set()
     for n in range(1, 6):
         texto_fecha = _texto(row, f'fecha{n}_fecha')
         if texto_fecha:
@@ -391,6 +391,30 @@ def _extraer_hotel(row, fecha_captura):
         # Tasa por plazas = personas alojadas ese día / plazas (capacidad en personas). Sin turistas
         # desglosados se usan las pernoctaciones del día (cada persona que duerme esa noche = 1).
         personas = (nacionales_dia + extranjeros_dia) or pernoctaciones
+
+        # --- CAPA DE RECHAZOS (regla de negocio DAMA: dimensión de Consistencia) ---
+        # El día se RECHAZA (no se carga, queda documentado con su motivo) si no se puede validar
+        # la ocupación de forma coherente:
+        #   - sin capacidad conocida (habitaciones_disponibles <= 0), o
+        #   - más habitaciones ocupadas que disponibles (físicamente imposible).
+        # Antes, ese segundo caso se ENMASCARABA topando la tasa a 100% y el registro entraba igual;
+        # ahora se rechaza en lugar de truncarse, como declara el proceso ETL.
+        motivo_rechazo = None
+        if disponibles <= 0:
+            motivo_rechazo = 'sin_capacidad: habitaciones_disponibles<=0'
+        elif ocupadas > disponibles:
+            motivo_rechazo = f'ocupadas>disponibles: {ocupadas}>{disponibles}'
+        if motivo_rechazo:
+            bloques_rechazados.append({
+                'fecha': str(fecha), 'motivo': motivo_rechazo,
+                'habitaciones_ocupadas': ocupadas, 'habitaciones_disponibles': disponibles,
+                'checkin_nacionales': nacionales_dia, 'checkin_extranjeros': extranjeros_dia,
+                'pernoctaciones': pernoctaciones,
+                'tarifa_cobrada': float(_decimal(row, f'fecha{n}_tarifa') or 0.0),
+            })
+            avisos.append(f"Fecha {n}: {motivo_rechazo}; registro enviado a la capa de rechazos (no se carga)")
+            continue
+
         bloques.append({
             'fecha': fecha,
             'checkin_nacionales': nacionales_dia,
@@ -399,8 +423,10 @@ def _extraer_hotel(row, fecha_captura):
             'pernoctaciones': pernoctaciones,
             'habitaciones_ocupadas': ocupadas,
             'tarifa_cobrada': _decimal(row, f'fecha{n}_tarifa') or 0.0,
-            'ocupacion_porcentaje': round(min(100.0, ocupadas / disponibles * 100), 2) if disponibles > 0 else 0.0,
-            'ocupacion_plazas_porcentaje': round(min(100.0, personas / plazas * 100), 2) if plazas > 0 else None,
+            # Sin enmascarar: aquí disponibles>0 y ocupadas<=disponibles (ya validado), así que la
+            # tasa cae naturalmente en 0-100% sin necesidad de min().
+            'ocupacion_porcentaje': round(ocupadas / disponibles * 100, 2),
+            'ocupacion_plazas_porcentaje': round(personas / plazas * 100, 2) if plazas > 0 and personas <= plazas else None,
         })
 
     return {
@@ -415,6 +441,7 @@ def _extraer_hotel(row, fecha_captura):
         'habitaciones_disponibles': disponibles,
         'plazas_disponibles': _entero(row, 'num_plazas'),
         'bloques': bloques,
+        'bloques_rechazados': bloques_rechazados,
     }, avisos
 
 
@@ -481,18 +508,34 @@ def procesar_encuestas_app(df, tipo_encuesta, get_db_connection):
     cursor = connection.cursor()
     cont = _Contador()
     insertados, errores, omitidos, detalles = 0, 0, 0, []
+    rechazados = 0  # registros enviados a la capa de rechazos (reglas de calidad DAMA)
     hoteles_creados = []
     registros_ocupacion = 0
 
     try:
         hoteles_por_nombre = {}  # nombre normalizado -> [(id_hotel, canton)]
-        sql_crear_hotel = sql_ocupacion = None
+        sql_crear_hotel = sql_ocupacion = sql_rechazo = None
         con_canton_hotel = con_feriado = False
+        soporta_rechazos = False
         if tipo_encuesta == 'hotel':
             columnas_hoteles = columnas_de(cursor, 'hoteles')
             columnas_ocupacion = columnas_de(cursor, 'ocupacion_hotelera')
             sql_crear_hotel, con_canton_hotel = _sql_crear_hotel(columnas_hoteles)
             sql_ocupacion, con_feriado, con_plazas = _sql_ocupacion(columnas_ocupacion)
+
+            # Capa de rechazos (marco DAMA): los registros que violan una regla de calidad se
+            # guardan aquí con su motivo, en vez de cargarse o truncarse. Guardado: solo persiste
+            # si la tabla existe (si no, se informa en las advertencias). Ver migracion_etl_rechazos.sql.
+            soporta_rechazos = len(columnas_de(cursor, 'etl_rechazos')) > 0
+            sql_rechazo = (
+                "INSERT INTO etl_rechazos (tipo_encuesta, motivo, hotel, fecha, habitaciones_ocupadas, "
+                "habitaciones_disponibles, detalle, id_respuesta, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())")
+            if not soporta_rechazos:
+                advertencias.append(
+                    "La capa de rechazos (tabla 'etl_rechazos') no existe: los registros fuera de regla "
+                    "se informan pero NO se persisten. Corre la migración migracion_etl_rechazos.sql.")
+
             if not (con_canton_hotel and con_feriado):
                 advertencias.append(
                     "Reinicia el backend para aplicar la actualización de la base de datos: sin ella no se "
@@ -587,10 +630,23 @@ def procesar_encuestas_app(df, tipo_encuesta, get_db_connection):
                         if len(detalles) < 10:
                             detalles.append(f"Fila {fila_num}: falta el nombre del establecimiento")
                         continue
+                    # Capa de rechazos: persistir los días que violaron una regla de negocio,
+                    # documentados con su motivo (NO entran en ocupacion_hotelera).
+                    for br in r.get('bloques_rechazados', []):
+                        if soporta_rechazos:
+                            cursor.execute(sql_rechazo, (
+                                'hotel', br['motivo'], r['nombre'][:255], br['fecha'],
+                                br['habitaciones_ocupadas'], br['habitaciones_disponibles'],
+                                json.dumps(br, ensure_ascii=False, default=str), id_resp))
+                        rechazados += 1
+
                     if not r['bloques']:
-                        errores += 1
-                        if len(detalles) < 10:
-                            detalles.append(f"Fila {fila_num}: no trae ninguna fecha válida de ocupación")
+                        # Sin días válidos: solo es "error" si TAMPOCO hubo rechazos (si los hubo,
+                        # ya quedaron documentados y contados en la capa de rechazos).
+                        if not r.get('bloques_rechazados'):
+                            errores += 1
+                            if len(detalles) < 10:
+                                detalles.append(f"Fila {fila_num}: no trae ninguna fecha válida de ocupación")
                         continue
 
                     candidatos, completar_canton = _elegir_hotel(
@@ -661,6 +717,12 @@ def procesar_encuestas_app(df, tipo_encuesta, get_db_connection):
             f"{insertados} encuesta(s) de hotel generaron {registros_ocupacion} registro(s) de ocupación "
             f"(uno por cada fecha del feriado reportada)."
         )
+    if rechazados:
+        advertencias.append(
+            f"{rechazados} registro(s) de ocupación se enviaron a la CAPA DE RECHAZOS por no cumplir las "
+            f"reglas de calidad (ocupadas>disponibles o sin capacidad conocida): quedan documentados y NO "
+            f"se cargaron (antes la tasa se topaba a 100% y el registro entraba igual)."
+        )
     if omitidos:
         advertencias.append(
             f"{omitidos} respuesta(s) ya habían sido cargadas antes y se omitieron (no se duplican)."
@@ -679,4 +741,4 @@ def procesar_encuestas_app(df, tipo_encuesta, get_db_connection):
         )
 
     return {'insertados': insertados, 'errores': errores, 'detalles': detalles,
-            'advertencias': advertencias, 'omitidos': omitidos}
+            'advertencias': advertencias, 'omitidos': omitidos, 'rechazados': rechazados}
