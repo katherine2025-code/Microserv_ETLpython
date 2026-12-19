@@ -37,6 +37,8 @@ quedan marcados en la advertencia de la respuesta para que el administrador
 los revise/complete después desde el panel.
 """
 import re
+import json
+import datetime as _dt
 import pandas as pd
 
 from etl_utils import _reparar_mojibake, _norm
@@ -51,6 +53,45 @@ REPETICIONES = ['fila', 'fila_1', 'fila_2', 'fila_3', 'fila_4']
 # parroquia con la de cantón (que trae valores parecidos).
 PARROQUIAS_DISTINTIVAS = {'manglaralto', 'colonche'}
 PARROQUIAS_CONOCIDAS = PARROQUIAS_DISTINTIVAS | {'santa elena', 'salinas'}
+
+# Días de "puente" (fin de semana largo) que se admiten alrededor de la ventana oficial de un
+# feriado para atribuirle la ocupación recolectada esos días. Cubre casos reales: Carnaval oficial
+# 16-17 feb pero se encuesta del 14 al 19; Difuntos oficial 2-3 nov con reportes del 31 oct al 4 nov.
+FERIADO_TOLERANCIA_DIAS = 3
+
+
+def _a_fecha(valor):
+    """Normaliza a datetime.date un valor que puede venir como date, datetime o 'YYYY-MM-DD'."""
+    if isinstance(valor, _dt.datetime):
+        return valor.date()
+    if isinstance(valor, _dt.date):
+        return valor
+    try:
+        return _dt.datetime.strptime(str(valor)[:10], '%Y-%m-%d').date()
+    except (ValueError, TypeError):
+        return None
+
+
+def feriado_de_fecha(fecha_str, feriados_cat, tolerancia=FERIADO_TOLERANCIA_DIAS):
+    """Devuelve el NOMBRE del feriado al que pertenece una fecha, o None si no cae en ninguno.
+    feriados_cat: lista de (nombre, fecha_inicio, fecha_fin) tomada de la tabla `feriados`.
+    Si la fecha cae dentro de la ventana oficial, coincide directo; si cae en los días de puente
+    (±tolerancia), se atribuye al feriado más cercano. Esta es la etiqueta canónica que el
+    dashboard y el modelo usan para agrupar la ocupación por feriado."""
+    d = _a_fecha(fecha_str)
+    if d is None:
+        return None
+    mejor, mejor_dist = None, None
+    for nombre, ini, fin in feriados_cat:
+        ini_d, fin_d = _a_fecha(ini), _a_fecha(fin)
+        if ini_d is None or fin_d is None:
+            continue
+        if ini_d <= d <= fin_d:
+            return nombre  # dentro de la ventana oficial
+        dist = (ini_d - d).days if d < ini_d else (d - fin_d).days
+        if dist <= tolerancia and (mejor_dist is None or dist < mejor_dist):
+            mejor, mejor_dist = nombre, dist
+    return mejor
 
 
 def es_formulario_establecimientos(columnas) -> bool:
@@ -482,6 +523,7 @@ def procesar_establecimientos(df, get_db_connection):
     connection = get_db_connection()
     cursor = connection.cursor()
     insertados, errores, omitidos, detalles = 0, 0, 0, []
+    rechazados = 0  # registros enviados a la capa de rechazos (reglas de calidad DAMA)
     hoteles_creados = []
 
     try:
@@ -514,6 +556,38 @@ def procesar_establecimientos(df, get_db_connection):
                 "archivo (falta la columna ocupacion_hotelera.uuid_kobo)."
             )
 
+        # Catálogo de feriados (fuente canónica de nombres y fechas). Con él se etiqueta cada registro
+        # de ocupación por FECHA, ya que el formulario Kobo no trae la columna 'feriado' (a diferencia
+        # del CSV de la app). Así la ocupación Kobo queda agrupable por feriado como la de la app.
+        con_feriado = 'feriado' in columnas_de(cursor, 'ocupacion_hotelera')
+        feriados_cat = []
+        if con_feriado:
+            cursor.execute("SELECT nombre, fecha_inicio, fecha_fin FROM feriados")
+            feriados_cat = [(f['nombre'], f['fecha_inicio'], f['fecha_fin']) for f in cursor.fetchall()]
+            if not feriados_cat:
+                advertencias.append(
+                    "La tabla de feriados está vacía: los registros de ocupación se guardarán SIN "
+                    "etiqueta de feriado. Carga el calendario oficial de feriados y vuelve a subir."
+                )
+        else:
+            advertencias.append(
+                "Reinicia el backend para crear la columna ocupacion_hotelera.feriado "
+                "(sin ella la ocupación no queda etiquetada por feriado)."
+            )
+
+        # Capa de rechazos (marco DAMA): los registros que violan una regla de calidad se guardan
+        # aquí con su motivo, en vez de cargarse "tal cual". Mismo criterio que el camino de la app,
+        # para que la calidad sea pareja en TODOS los feriados (Kobo y app). Ver migracion_etl_rechazos.sql.
+        soporta_rechazos = len(columnas_de(cursor, 'etl_rechazos')) > 0
+        sql_rechazo = (
+            "INSERT INTO etl_rechazos (tipo_encuesta, motivo, hotel, fecha, habitaciones_ocupadas, "
+            "habitaciones_disponibles, detalle, id_respuesta, created_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())")
+        if not soporta_rechazos:
+            advertencias.append(
+                "La capa de rechazos (tabla 'etl_rechazos') no existe: los registros fuera de regla "
+                "se informan pero NO se persisten. Corre la migración migracion_etl_rechazos.sql.")
+
         con_dias = 'dias_reportados' in columnas_de(cursor, 'ocupacion_hotelera')
         if not con_dias:
             advertencias.append(
@@ -533,9 +607,10 @@ def procesar_establecimientos(df, get_db_connection):
             campos.append('dias_reportados')
         if con_plazas:
             campos += ['plazas_disponibles', 'ocupacion_plazas_porcentaje']
+        if con_feriado:
+            campos.append('feriado')
         sql = (f"INSERT INTO ocupacion_hotelera ({', '.join(campos)}, fuente_dato, created_at) "
                f"VALUES ({', '.join(['%s'] * len(campos))}, 'Encuesta', NOW())")
-        filas_sobre_capacidad = 0
 
         for index, row in df.iterrows():
             fila_num = int(index) + 2  # +1 por índice 0, +1 por la fila de encabezado
@@ -590,6 +665,32 @@ def procesar_establecimientos(df, get_db_connection):
                     continue
 
                 id_hotel = candidatos[0]
+
+                # Capa de rechazos (DAMA): reglas de negocio que hacen imposible/irreal el registro.
+                # No se carga en ocupacion_hotelera; se documenta en etl_rechazos con su motivo.
+                disponibles = registro['habitaciones_disponibles']
+                ocupadas = registro['habitaciones_ocupadas']
+                motivo_rechazo = None
+                if not disponibles or disponibles <= 0:
+                    motivo_rechazo = 'sin_capacidad: habitaciones_disponibles<=0'
+                elif registro['dias_sobre_capacidad'] > 0:
+                    motivo_rechazo = (
+                        f'ocupadas>disponibles: {registro["dias_sobre_capacidad"]} dia(s) con mas '
+                        f'habitaciones ocupadas que la capacidad ({disponibles})')
+                if motivo_rechazo:
+                    if soporta_rechazos:
+                        cursor.execute(sql_rechazo, (
+                            'hotel', motivo_rechazo, registro['nombre_establecimiento'][:255], fecha,
+                            ocupadas, disponibles,
+                            json.dumps({'fecha': fecha, 'motivo': motivo_rechazo, 'uuid_kobo': uuid_fila,
+                                        'dias_sobre_capacidad': registro['dias_sobre_capacidad']},
+                                       ensure_ascii=False, default=str),
+                            None))
+                    if uuid_fila:
+                        uuids_existentes.add(uuid_fila)  # no reprocesar este envío en re-cargas
+                    rechazados += 1
+                    continue
+
                 valores = [
                     id_hotel, fecha,
                     registro['checkin_nacionales'], registro['checkin_extranjeros'], registro['total_turistas'],
@@ -601,6 +702,8 @@ def procesar_establecimientos(df, get_db_connection):
                     valores.append(registro['dias_reportados'])
                 if con_plazas:
                     valores += [registro['plazas_disponibles'], registro['ocupacion_plazas_porcentaje']]
+                if con_feriado:
+                    valores.append(feriado_de_fecha(fecha, feriados_cat))
                 cursor.execute(sql, tuple(valores))
                 if registro['plazas_disponibles']:
                     # La capacidad en plazas es un dato del establecimiento: se completa en su ficha
@@ -609,8 +712,6 @@ def procesar_establecimientos(df, get_db_connection):
                         "UPDATE hoteles SET plazas_disponibles = %s WHERE id_hotel = %s AND plazas_disponibles IS NULL",
                         (registro['plazas_disponibles'], id_hotel)
                     )
-                if registro['dias_sobre_capacidad']:
-                    filas_sobre_capacidad += 1
                 if uuid_fila:
                     uuids_existentes.add(uuid_fila)  # protege también contra duplicados DENTRO del mismo archivo
                 insertados += 1
@@ -634,15 +735,16 @@ def procesar_establecimientos(df, get_db_connection):
             + ("..." if len(hoteles_creados) > 10 else "")
             + ". Revisa/completa sus datos en Hoteles (categoría, contacto, etc.)."
         )
-    if filas_sobre_capacidad:
+    if rechazados:
         advertencias.append(
-            f"Consistencia: {filas_sobre_capacidad} hotel(es) reportaron algún día con más habitaciones "
-            "ocupadas que su capacidad declarada (posible error de digitación). Se cargaron tal cual, "
-            "con el porcentaje topado en 100%; conviene revisarlos."
+            f"{rechazados} registro(s) de ocupación se enviaron a la CAPA DE RECHAZOS por no cumplir las "
+            "reglas de calidad (más habitaciones ocupadas que la capacidad, o sin capacidad conocida): "
+            "quedan documentados en 'etl_rechazos' y NO se cargaron."
         )
     if omitidos:
         advertencias.append(
             f"{omitidos} fila(s) ya estaban cargadas (mismo envío) y se omitieron - no se duplicaron."
         )
 
-    return {'insertados': insertados, 'errores': errores, 'omitidos': omitidos, 'detalles': detalles, 'advertencias': advertencias}
+    return {'insertados': insertados, 'errores': errores, 'omitidos': omitidos, 'rechazados': rechazados,
+            'detalles': detalles, 'advertencias': advertencias}
